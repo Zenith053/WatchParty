@@ -43,3 +43,13 @@ CREATE TABLE IF NOT EXISTS skip_votes (
   user_id    TEXT        NOT NULL,
   PRIMARY KEY (room_id, user_id)
 );
+
+-- ── Scalability indexes ───────────────────────────────────────────────────
+-- Speeds up member lookups per room (joinRoom, getMemberCount, broadcastMemberList)
+CREATE INDEX IF NOT EXISTS idx_room_members_room ON room_members(room_id);
+
+-- Speeds up skip vote counts per room (voteSkip, getSkipCount)
+CREATE INDEX IF NOT EXISTS idx_skip_votes_room ON skip_votes(room_id);
+
+-- Speeds up active-room count check in createRoom (NFR-04 capacity enforcement)
+CREATE INDEX IF NOT EXISTS idx_rooms_last_active ON rooms(last_active_at);
