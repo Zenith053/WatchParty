@@ -1,0 +1,23 @@
+
+[same instance]  host sought to 600 s, playing
+  broadcast SEEK reached guest : 600
+  chat reached host            : true
+  guest "Sync now" answer      : 600.3 s, playing
+  late joiner CATCHUP          : 600.6 s, playing
+  SYNC_CHECK                   : Failed to process SYNC_CHECK
+  host left -> new host        : guest; HOST_PROMOTED delivered: true
+
+[two instances]  host sought to 600 s, playing
+  broadcast SEEK reached guest : 600
+  chat reached host            : true
+  guest "Sync now" answer      : 0.0 s, paused
+  late joiner CATCHUP          : 0.0 s, paused
+  SYNC_CHECK                   : Failed to process SYNC_CHECK
+  host left -> new host        : guest; HOST_PROMOTED delivered: false
+ 
+trial 0 [db] PostgreSQL unavailable, switching to in-memory mode: duplicate key value violates unique constraint "pg_extension_name_index"
+trial 0 [db] PostgreSQL unavailable, switching to in-memory mode: duplicate key value violates unique constraint "pg_extension_name_index"
+trial 3 [db] PostgreSQL unavailable, switching to in-memory mode: duplicate key value violates unique constraint "pg_extension_name_index"
+trial 3 [db] PostgreSQL unavailable, switching to in-memory mode: duplicate key value violates unique constraint "pg_extension_name_index"
+trial 3 [db] PostgreSQL unavailable, switching to in-memory mode: duplicate key value violates unique constraint "pg_extension_name_index"
+simultaneous boot: 5/20 instances fell back to a private in-memory DB
