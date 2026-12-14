@@ -48,13 +48,13 @@ class BaseCommand {
   }
 
   /** Broadcast a message to all room members (optionally excluding one). */
-  broadcast(obj, excludeUserId = null) {
-    this.ctx.broadcast(obj, excludeUserId);
+  async broadcast(obj, excludeUserId = null) {
+    await this.ctx.broadcast(obj, excludeUserId);
   }
 
   /** Refresh the member list for all room members. */
-  broadcastMemberList() {
-    this.ctx.broadcastMemberList();
+  async broadcastMemberList() {
+    await this.ctx.broadcastMemberList();
   }
 
   /** Emit a room-scoped event on the event bus. */

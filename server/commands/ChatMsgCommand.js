@@ -17,7 +17,7 @@ class ChatMsgCommand extends BaseCommand {
 
   async execute(msg) {
     const text = (msg.text ?? '').trim().slice(0, 500);
-    const member = this.ctx.getMember(this.userId);
+    const member = await this.ctx.getMember(this.userId);
 
     const chatMsg = {
       type: 'CHAT_MSG',
@@ -27,11 +27,11 @@ class ChatMsgCommand extends BaseCommand {
       timestamp: new Date().toISOString(),
     };
 
-    // Store in history (delegated to ChatService — Smell #3 fix)
-    this.ctx.chatService.append(this.roomId, chatMsg);
+    // Store in history (Redis-backed ChatService)
+    await this.ctx.chatService.append(this.roomId, chatMsg);
 
-    // Broadcast to all room members
-    this.broadcast(chatMsg);
+    // Broadcast to all room members (via Redis Pub/Sub)
+    await this.broadcast(chatMsg);
     this.emitEvent('chat:message', { text });
   }
 }

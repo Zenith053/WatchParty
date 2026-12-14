@@ -17,7 +17,7 @@ class ChatReactionCommand extends BaseCommand {
 
   async execute(msg) {
     const emoji = (msg.emoji ?? '').trim().slice(0, 8);
-    const member = this.ctx.getMember(this.userId);
+    const member = await this.ctx.getMember(this.userId);
 
     const reactionMsg = {
       type: 'CHAT_REACTION',
@@ -27,11 +27,11 @@ class ChatReactionCommand extends BaseCommand {
       timestamp: new Date().toISOString(),
     };
 
-    // Store in history (delegated to ChatService — Smell #3 fix)
-    this.ctx.chatService.append(this.roomId, reactionMsg);
+    // Store in history (Redis-backed ChatService)
+    await this.ctx.chatService.append(this.roomId, reactionMsg);
 
-    // Broadcast to all
-    this.broadcast(reactionMsg);
+    // Broadcast to all (via Redis Pub/Sub)
+    await this.broadcast(reactionMsg);
     this.emitEvent('chat:reaction', { emoji });
   }
 }

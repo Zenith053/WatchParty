@@ -18,14 +18,14 @@ class SetNameCommand extends BaseCommand {
 
   async execute(msg) {
     const newName = (msg.displayName ?? '').trim().slice(0, 32);
-    const member = this.ctx.getMember(this.userId);
+    const member = await this.ctx.getMember(this.userId);
 
     if (member) {
       const oldName = member.displayName;
-      // Use RoomMember.rename() instead of direct mutation (Smell #9 fix)
-      member.rename(newName);
+      // Update display name in Redis
+      await this.ctx.roomManager.setDisplayName(this.roomId, this.userId, newName);
 
-      // Persist to DB (module-level import — Smell #7 fix)
+      // Persist to DB
       try {
         await query(
           `UPDATE room_members SET display_name = $1 WHERE room_id = $2 AND user_id = $3`,
@@ -33,10 +33,10 @@ class SetNameCommand extends BaseCommand {
         );
       } catch { /* DB unavailable */ }
 
-      this.broadcastMemberList();
+      await this.broadcastMemberList();
 
       // Notify everyone about the name change
-      this.broadcast({
+      await this.broadcast({
         type: 'CHAT_MSG',
         userId: 'system',
         displayName: 'System',

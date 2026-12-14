@@ -1,14 +1,15 @@
 /**
- * stateStore.js — Singleton Pattern for playback state management (NFR-03)
+ * stateStore.js — Redis-primary playback state management (NFR-03)
  *
  * Design Patterns:
- *   - Singleton:      StateStore class with lazy initialization and explicit connect()
+ *   - Singleton:      StateStore class with lazy initialization
  *   - State Machine:  Validates playback status transitions via RoomStateMachine
  *
- * Layer 1: In-memory Map  (µs reads, lives with process)
- * Layer 2: Redis hash      (persistence across restarts / crashes)
+ * Storage:
+ *   Primary:  Redis hash  (room:{roomId}:state)
+ *   L1 Cache: In-memory Map (µs reads for hot path)
  *
- * If Redis is unavailable, gracefully degrades to memory-only mode.
+ * Redis is REQUIRED — no graceful degradation.
  *
  * Snapshot shape: { url, position, status, updatedAt }
  *   url       – current video URL (normalised embed)
@@ -18,6 +19,7 @@
  */
 'use strict';
 
+const { redis } = require('./RedisClient');
 const { RoomStateMachine } = require('./roomStateMachine');
 
 // ── Singleton StateStore class ────────────────────────────────────────────
@@ -44,65 +46,11 @@ class StateStore {
   }
 
   constructor() {
-    /** @type {Map<string, object>} In-memory state (always available) */
+    /** @type {Map<string, object>} In-memory L1 cache */
     this.memStore = new Map();
 
     /** @type {Map<string, RoomStateMachine>} Per-room state machines */
     this.machines = new Map();
-
-    /** @type {object|null} Redis client */
-    this.redis = null;
-
-    /** @type {boolean} Whether Redis is connected and usable */
-    this.redisAvailable = false;
-
-    this._connectRedis();
-  }
-
-  /**
-   * Attempt to connect to Redis. Non-blocking; degrades gracefully.
-   */
-  _connectRedis() {
-    try {
-      const Redis = require('ioredis');
-      this.redis = new Redis(process.env.WP_REDIS_URL || 'redis://localhost:6379', {
-        lazyConnect: true,
-        maxRetriesPerRequest: 1,
-        retryStrategy(times) {
-          if (times > 2) {
-            console.warn('[stateStore] Redis unavailable — running memory-only mode');
-            return null; // stop retrying
-          }
-          return Math.min(times * 200, 1000);
-        },
-        enableOfflineQueue: false,
-        connectTimeout: 3000,
-      });
-
-      this.redis.on('connect', () => {
-        this.redisAvailable = true;
-        console.log('[stateStore] Redis connected');
-      });
-
-      this.redis.on('error', (err) => {
-        if (this.redisAvailable) {
-          console.warn('[stateStore] Redis error (falling back to memory):', err.message);
-        }
-        this.redisAvailable = false;
-      });
-
-      this.redis.on('close', () => {
-        this.redisAvailable = false;
-      });
-
-      // Attempt connection but don't block startup
-      this.redis.connect().catch(() => {
-        console.warn('[stateStore] Redis not available — using memory-only mode');
-        this.redisAvailable = false;
-      });
-    } catch {
-      console.warn('[stateStore] ioredis not available — using memory-only mode');
-    }
   }
 
   /** Redis key for a room's state hash. */
@@ -129,7 +77,7 @@ class StateStore {
   }
 
   /**
-   * Write snapshot to both layers.
+   * Write snapshot to Redis (primary) and L1 cache.
    * Validates state transitions via the RoomStateMachine.
    *
    * @param {string} roomId
@@ -159,54 +107,51 @@ class StateStore {
         machine.transition(snapshot.status);
       } catch (err) {
         console.warn(`[stateStore] ${err.message} — allowing anyway for backward compat`);
-        // Allow the transition for backward compatibility but log the warning
         this.machines.set(roomId, new RoomStateMachine(snapshot.status));
       }
     }
 
     const existing = this.memStore.get(roomId) ?? {};
     const next = { ...existing, ...snapshot, updatedAt: new Date().toISOString() };
-    this.memStore.set(roomId, next);
 
-    if (this.redisAvailable && this.redis) {
-      try {
-        await this.redis.hset(this._redisKey(roomId), next);
-        await this.redis.expire(this._redisKey(roomId), this.REDIS_TTL);
-      } catch {
-        // Redis unavailable — memory-only is degraded but functional
-      }
+    // Write to Redis first (primary)
+    const redisData = {};
+    for (const [k, v] of Object.entries(next)) {
+      redisData[k] = String(v ?? '');
     }
+    await redis.hset(this._redisKey(roomId), redisData);
+    await redis.expire(this._redisKey(roomId), this.REDIS_TTL);
+
+    // Update L1 cache
+    this.memStore.set(roomId, next);
 
     return next;
   }
 
   /**
-   * Read snapshot — memory first, Redis fallback.
+   * Read snapshot — L1 cache first, Redis on miss.
    * @param {string} roomId
    * @returns {object|null}
    */
   async getState(roomId) {
+    // Try L1 cache first (µs reads)
     const mem = this.memStore.get(roomId);
     if (mem) return mem;
 
-    if (this.redisAvailable && this.redis) {
-      try {
-        const raw = await this.redis.hgetall(this._redisKey(roomId));
-        if (raw && raw.url) {
-          // Rehydrate memory from Redis
-          const snap = {
-            url: raw.url,
-            position: parseFloat(raw.position ?? 0),
-            status: raw.status ?? 'paused',
-            updatedAt: raw.updatedAt,
-          };
-          this.memStore.set(roomId, snap);
-          return snap;
-        }
-      } catch {
-        // Redis unavailable
-      }
+    // Cache miss → read from Redis (primary)
+    const raw = await redis.hgetall(this._redisKey(roomId));
+    if (raw && raw.url) {
+      const snap = {
+        url: raw.url,
+        position: parseFloat(raw.position ?? 0),
+        status: raw.status ?? 'paused',
+        updatedAt: raw.updatedAt,
+      };
+      // Populate L1 cache
+      this.memStore.set(roomId, snap);
+      return snap;
     }
+
     return null;
   }
 
@@ -215,14 +160,8 @@ class StateStore {
    */
   async deleteState(roomId) {
     this.memStore.delete(roomId);
-    this.machines.delete(roomId); // Clean up state machine
-    if (this.redisAvailable && this.redis) {
-      try {
-        await this.redis.del(this._redisKey(roomId));
-      } catch {
-        // ignore
-      }
-    }
+    this.machines.delete(roomId);
+    await redis.del(this._redisKey(roomId));
   }
 }
 
@@ -257,4 +196,10 @@ module.exports = {
   deleteState: (roomId)          => store.deleteState(roomId),
   buildPlaybackClock,
   StateStore,  // Export class for testing
+  /** Returns Redis health status for the deep health check endpoint. */
+  _getRedisStatus() {
+    // Redis is always required now — check actual connection status
+    const status = redis.status;
+    return { ok: status === 'ready', mode: status };
+  },
 };

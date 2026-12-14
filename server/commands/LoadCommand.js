@@ -25,8 +25,8 @@ class LoadCommand extends BaseCommand {
     const url = normaliseUrl(msg.url ?? '');
     const snap = await setState(this.roomId, { url, position: 0, status: 'paused' });
     await clearSkipVotes(this.roomId);
-    this.broadcast({ type: 'LOAD', ...buildPlaybackClock(snap) });
-    this.ctx.broadcastSkipStatus(0);
+    await this.broadcast({ type: 'LOAD', ...buildPlaybackClock(snap) });
+    await this.ctx.broadcastSkipStatus(0);
     this.emitEvent('playback:load', { url });
     console.log(`[sync] LOAD room=${this.roomId} user=${this.userId}`);
   }

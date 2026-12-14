@@ -15,9 +15,9 @@ class SkipVoteCommand extends BaseCommand {
       return;
     }
 
-    // Use ctx.getMemberCount() instead of raw Map access (Smell #6 fix)
-    const totalMembers = this.ctx.getMemberCount();
-    this.ctx.broadcastSkipStatus(result.count);
+    // Use ctx.getMemberCount() — now async (Redis-backed)
+    const totalMembers = await this.ctx.getMemberCount();
+    await this.ctx.broadcastSkipStatus(result.count);
 
     // Check majority → auto-play next
     if (checkSkipMajority(result.count, totalMembers)) {

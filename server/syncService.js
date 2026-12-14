@@ -9,6 +9,10 @@
  *   - Mediator:  This module mediates all room communication. Per-room state
  *                 is managed via RoomManager and ChatService (extracted classes).
  *
+ * Scalability: RoomManager uses Redis for state + Pub/Sub for cross-instance
+ *              broadcast. ChatService uses Redis lists. All member operations
+ *              are async.
+ *
  * FR-02 Playback Sync:   host PLAY/PAUSE/SEEK → broadcast to all guests (≤1 s, NFR-01)
  * FR-03 Late-Join:       CATCHUP snapshot sent immediately on JOIN
  * FR-04 Host/Guest:      non-host commands are rejected (via Command.validate())
@@ -65,7 +69,7 @@ const RoomManager             = require('./RoomManager');
 const RoomMember              = require('./RoomMember');
 const ChatService             = require('./ChatService');
 
-// ── Extracted services (replacing raw Maps — Design Smells #1, #3, #5, #6) ──
+// ── Extracted services (Redis-backed for horizontal scaling) ──
 
 const roomManager = new RoomManager();
 const chatService = new ChatService();
@@ -75,9 +79,9 @@ const HOST_MIGRATION_DELAY_MS = 2_500; // promote within 3 s (NFR-03)
 /**
  * RESET function ONLY for testing purposes to avoid cross-test state leakage.
  */
-function _resetSyncService() {
-  roomManager.reset();
-  chatService.reset();
+async function _resetSyncService() {
+  await roomManager.reset();
+  await chatService.reset();
 }
 
 // ── Queue & Skip Helpers ──────────────────────────────────────────────────
@@ -88,7 +92,7 @@ function _resetSyncService() {
 async function broadcastQueue(roomId) {
   try {
     const queue = await getQueue(roomId);
-    roomManager.broadcast(roomId, { type: 'QUEUE_UPDATE', queue });
+    await roomManager.broadcast(roomId, { type: 'QUEUE_UPDATE', queue });
   } catch (err) {
     console.error('[sync] broadcastQueue error:', err.message);
   }
@@ -97,10 +101,10 @@ async function broadcastQueue(roomId) {
 /**
  * Broadcast skip vote status to all room members (FR-06).
  */
-function broadcastSkipStatus(roomId, count) {
-  const totalMembers = roomManager.getMemberCount(roomId);
+async function broadcastSkipStatus(roomId, count) {
+  const totalMembers = await roomManager.getMemberCount(roomId);
   const needed = Math.floor(totalMembers / 2) + 1;
-  roomManager.broadcast(roomId, { type: 'SKIP_STATUS', count, needed });
+  await roomManager.broadcast(roomId, { type: 'SKIP_STATUS', count, needed });
 }
 
 /**
@@ -111,7 +115,7 @@ async function playNextFromQueue(roomId) {
   try {
     const entry = await popTopEntry(roomId);
     if (!entry) {
-      roomManager.broadcast(roomId, { type: 'QUEUE_EMPTY' });
+      await roomManager.broadcast(roomId, { type: 'QUEUE_EMPTY' });
       return;
     }
 
@@ -119,14 +123,14 @@ async function playNextFromQueue(roomId) {
     await setState(roomId, { url, position: 0, status: 'playing' });
     await clearSkipVotes(roomId);
 
-    roomManager.broadcast(roomId, { type: 'LOAD', url });
+    await roomManager.broadcast(roomId, { type: 'LOAD', url });
     // Auto-play after a brief delay for iframe load
-    setTimeout(() => {
-      roomManager.broadcast(roomId, { type: 'PLAY', position: 0 });
+    setTimeout(async () => {
+      await roomManager.broadcast(roomId, { type: 'PLAY', position: 0 });
     }, 500);
 
     await broadcastQueue(roomId);
-    broadcastSkipStatus(roomId, 0);
+    await broadcastSkipStatus(roomId, 0);
 
     eventBus.emitRoom(roomId, 'queue:auto_play', { url });
     console.log(`[sync] Auto-playing next from queue in room ${roomId}: ${url}`);
@@ -138,30 +142,30 @@ async function playNextFromQueue(roomId) {
 // ── Host Migration (FR-07 / NFR-03) ────────────────────────────────────────
 
 function scheduleHostMigration(roomId, _departedUserId) {
-  const members = roomManager.getMembers(roomId);
-  if (!members || members.size === 0) return;
-
   setTimeout(async () => {
-    const current = roomManager.getMembers(roomId);
-    if (!current || current.size === 0) return;
+    const members = await roomManager.getMembers(roomId);
+    if (!members || members.size === 0) return;
 
     // Still no host? Pick the longest-connected guest.
-    const hasHost = [...current.values()].some(m => m.role === 'host');
+    const hasHost = [...members.values()].some(m => m.role === 'host');
     if (hasHost) return;
 
-    const oldest = [...current.values()].reduce((a, b) =>
+    const oldest = [...members.values()].reduce((a, b) =>
       a.joinedAt < b.joinedAt ? a : b
     );
 
-    oldest.promote('host');
+    // Update role in Redis
+    await roomManager.setRole(roomId, oldest.userId, 'host');
+
     try {
       await promoteToHost(roomId, oldest.userId);
     } catch {
-      // DB might be unavailable; in-memory promotion still works
+      // DB might be unavailable; Redis promotion still works
     }
 
-    roomManager.send(oldest.ws, { type: 'HOST_PROMOTED', userId: oldest.userId });
-    roomManager.broadcastMemberList(roomId);
+    // Send HOST_PROMOTED to the new host (via their local WS if on this instance)
+    roomManager.sendToMember(roomId, oldest.userId, { type: 'HOST_PROMOTED', userId: oldest.userId });
+    await roomManager.broadcastMemberList(roomId);
 
     eventBus.emitRoom(roomId, 'room:host_migrated', { newHostId: oldest.userId });
     console.log(`[sync] Host migrated to ${oldest.userId} in room ${roomId}`);
@@ -205,10 +209,12 @@ function handleConnection(ws, _req) {
       userId   = msg.userId;
       userRole = msg.role ?? 'guest';
 
-      // NFR-04: Enforce max 10 members per room
-      const currentCount = roomManager.getMemberCount(roomId);
-      if (currentCount >= 10 && !roomManager.getMember(roomId, userId)) {
-        roomManager.send(ws, { type: 'ERROR', message: 'Room is full (max 10 users)' });
+      // NFR-04: Enforce max members per room
+      const maxMembers = parseInt(process.env.WP_MAX_MEMBERS_PER_ROOM ?? '10', 10);
+      const currentCount = await roomManager.getMemberCount(roomId);
+      const existingMember = await roomManager.getMember(roomId, userId);
+      if (currentCount >= maxMembers && !existingMember) {
+        roomManager.send(ws, { type: 'ERROR', message: `Room is full (max ${maxMembers} users)` });
         ws.close();
         return;
       }
@@ -217,7 +223,7 @@ function handleConnection(ws, _req) {
         ws, userId, role: userRole,
         displayName: msg.displayName ?? 'Guest',
       });
-      roomManager.addMember(roomId, member);
+      await roomManager.addMember(roomId, member);
 
       // FR-03 Late-Join Catch-up: send current playback state immediately
       const snap = await getState(roomId);
@@ -230,7 +236,7 @@ function handleConnection(ws, _req) {
         });
       }
 
-      roomManager.broadcastMemberList(roomId);
+      await roomManager.broadcastMemberList(roomId);
 
       // Send current queue to the new joiner (FR-05)
       try {
@@ -239,7 +245,7 @@ function handleConnection(ws, _req) {
       } catch { /* DB unavailable */ }
 
       // FR-10: Send chat history to late joiner
-      const history = chatService.getHistory(roomId);
+      const history = await chatService.getHistory(roomId);
       if (history.length > 0) {
         roomManager.send(ws, { type: 'CHAT_HISTORY', messages: history });
       }
@@ -255,7 +261,7 @@ function handleConnection(ws, _req) {
       return;
     }
 
-    const member = roomManager.getMember(roomId, userId);
+    const member = await roomManager.getMember(roomId, userId);
     if (member) userRole = member.role; // keep in sync with any promotions
 
     // ── Command Pattern: Dispatch via Registry ──────────────────────────────
@@ -265,26 +271,26 @@ function handleConnection(ws, _req) {
       return;
     }
 
-    // Build the execution context for this command (Smell #6: operations, not raw data)
+    // Build the execution context for this command
     const context = {
       roomId,
       userId,
       userRole,
       ws,
-      // Extracted services (replacing raw Maps)
+      // Extracted services (Redis-backed)
       roomManager,
       chatService,
       eventBus,
       // Convenience operations scoped to current room/user
-      getMember:           (uid) => roomManager.getMember(roomId, uid ?? userId),
-      getMemberCount:      ()    => roomManager.getMemberCount(roomId),
+      getMember:           async (uid) => await roomManager.getMember(roomId, uid ?? userId),
+      getMemberCount:      async ()    => await roomManager.getMemberCount(roomId),
       // Communication helpers
       send:                (obj) => roomManager.send(ws, obj),
-      broadcast:           (obj, exclude) => roomManager.broadcast(roomId, obj, exclude),
-      broadcastMemberList: ()    => roomManager.broadcastMemberList(roomId),
-      broadcastQueue:      ()    => broadcastQueue(roomId),
-      broadcastSkipStatus: (cnt) => broadcastSkipStatus(roomId, cnt),
-      playNextFromQueue:   ()    => playNextFromQueue(roomId),
+      broadcast:           async (obj, exclude) => await roomManager.broadcast(roomId, obj, exclude),
+      broadcastMemberList: async ()    => await roomManager.broadcastMemberList(roomId),
+      broadcastQueue:      async ()    => await broadcastQueue(roomId),
+      broadcastSkipStatus: async (cnt) => await broadcastSkipStatus(roomId, cnt),
+      playNextFromQueue:   async ()    => await playNextFromQueue(roomId),
     };
 
     const cmd = new CommandClass(context);
@@ -306,14 +312,15 @@ function handleConnection(ws, _req) {
 
   });
 
-  ws.on('close', () => {
+  ws.on('close', async () => {
     if (!roomId || !userId) return;
 
-    const departed = roomManager.removeMember(roomId, userId);
+    const departed = await roomManager.removeMember(roomId, userId);
 
-    if (roomManager.isEmpty(roomId)) {
-      roomManager.deleteRoom(roomId);
-      chatService.clear(roomId); // FR-10: clean up chat history
+    const empty = await roomManager.isEmpty(roomId);
+    if (empty) {
+      await roomManager.deleteRoom(roomId);
+      await chatService.clear(roomId); // FR-10: clean up chat history
       eventBus.teardownRoom(roomId); // Observer cleanup
       console.log(`[sync] Room ${roomId} empty — cleaned up`);
       return;
@@ -324,7 +331,7 @@ function handleConnection(ws, _req) {
       scheduleHostMigration(roomId, userId);
     }
 
-    roomManager.broadcastMemberList(roomId);
+    await roomManager.broadcastMemberList(roomId);
     eventBus.emitRoom(roomId, 'room:leave', { userId });
     console.log(`[sync] ${userId} left room ${roomId}`);
   });

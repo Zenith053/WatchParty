@@ -15,6 +15,7 @@ const http    = require('http');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 
+const { ensureReady: ensureRedis } = require('./RedisClient');
 const { initDb }          = require('./db');
 const { router, staticMiddleware } = require('./gateway');
 const { validateInviteToken } = require('./roomService');
@@ -23,7 +24,10 @@ const { handleConnection }   = require('./syncService');
 const PORT = parseInt(process.env.WP_PORT ?? '3000', 10);
 
 async function main() {
-  // 1. Initialise Postgres schema (idempotent)
+  // 1. Verify Redis is reachable (REQUIRED for scaling)
+  await ensureRedis();
+
+  // 2. Initialise Postgres schema (idempotent)
   await initDb();
 
   // 2. Build Express app

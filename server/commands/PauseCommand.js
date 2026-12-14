@@ -18,7 +18,7 @@ class PauseCommand extends BaseCommand {
   async execute(msg) {
     const position = parseFloat(msg.position ?? 0);
     const snap = await setState(this.roomId, { position, status: 'paused' });
-    this.broadcast({ type: 'PAUSE', ...buildPlaybackClock(snap) });
+    await this.broadcast({ type: 'PAUSE', ...buildPlaybackClock(snap) });
     this.emitEvent('playback:pause', { position });
     console.log(`[sync] PAUSE room=${this.roomId} user=${this.userId} position=${position}`);
   }

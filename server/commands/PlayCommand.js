@@ -18,7 +18,7 @@ class PlayCommand extends BaseCommand {
   async execute(msg) {
     const position = parseFloat(msg.position ?? 0);
     const snap = await setState(this.roomId, { position, status: 'playing' });
-    this.broadcast({ type: 'PLAY', ...buildPlaybackClock(snap) });
+    await this.broadcast({ type: 'PLAY', ...buildPlaybackClock(snap) });
     this.emitEvent('playback:play', { position });
     console.log(`[sync] PLAY room=${this.roomId} user=${this.userId} position=${position}`);
   }
