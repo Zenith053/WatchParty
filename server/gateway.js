@@ -17,6 +17,8 @@
 const express   = require('express');
 const path      = require('path');
 const { createRoom, joinRoom } = require('./roomService');
+const { query: dbQuery }       = require('./db');
+const stateStoreModule         = require('./stateStore');
 
 // ── API Gateway Facade ────────────────────────────────────────────────────
 
@@ -76,8 +78,47 @@ class APIGateway {
     this.router.post('/rooms',      createRoom);
     this.router.post('/rooms/join', joinRoom);
 
-    // Health check
+    // Shallow health check (fast, for liveness probes)
     this.router.get('/health', (_req, res) => res.json({ status: 'ok' }));
+
+    // Deep health check (readiness probe — verifies DB, Redis, memory)
+    this.router.get('/health/deep', async (_req, res) => {
+      const checks = {};
+
+      // 1. Database connectivity
+      const dbStart = Date.now();
+      try {
+        await dbQuery('SELECT 1');
+        checks.database = { ok: true, latencyMs: Date.now() - dbStart };
+      } catch (err) {
+        checks.database = { ok: false, error: err.message };
+      }
+
+      // 2. Redis connectivity (optional — not a hard failure)
+      const redisStatus = stateStoreModule._getRedisStatus
+        ? stateStoreModule._getRedisStatus()
+        : null;
+      if (redisStatus !== null) {
+        checks.redis = redisStatus;
+      }
+
+      // 3. Memory pressure (warn at 80% heap usage)
+      const mem = process.memoryUsage();
+      const heapRatio = mem.heapUsed / mem.heapTotal;
+      checks.memory = {
+        ok: heapRatio < 0.8,
+        heapUsedMB: Math.round(mem.heapUsed / 1_048_576),
+        heapTotalMB: Math.round(mem.heapTotal / 1_048_576),
+        rssMB: Math.round(mem.rss / 1_048_576),
+      };
+
+      const allOk = Object.values(checks).every(c => c.ok);
+      res.status(allOk ? 200 : 503).json({
+        status: allOk ? 'healthy' : 'degraded',
+        uptime: Math.round(process.uptime()),
+        checks,
+      });
+    });
   }
 
   // ── Public API ────────────────────────────────────────────────────────
