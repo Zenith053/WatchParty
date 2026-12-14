@@ -5,9 +5,12 @@
  */
 'use strict';
 
-jest.mock('../server/db', () => {
+// Mock database setup with reset capability for test cleanup
+const mockDbFactory = () => {
   const rows = new Map();
   const members = new Map();
+  const queues = new Map();
+  
   return {
     initDb: jest.fn().mockResolvedValue(undefined),
     query: jest.fn(async (sql, params) => {
@@ -34,14 +37,37 @@ jest.mock('../server/db', () => {
         members.set(key, list);
         return { rows: [] };
       }
+      // DELETE room (cascade deletes members)
+      if (sql.startsWith('DELETE FROM rooms')) {
+        const roomId = params[0];
+        rows.delete(roomId);
+        members.delete(roomId);
+        queues.delete(roomId);
+        return { rows: [] };
+      }
+      // DELETE members from room
+      if (sql.startsWith('DELETE FROM room_members')) {
+        const roomId = params[0];
+        members.delete(roomId);
+        return { rows: [] };
+      }
       // UPDATE last_active_at
       if (sql.startsWith('UPDATE rooms')) {
         return { rows: [] };
       }
       return { rows: [] };
     }),
+    // Expose reset function for test cleanup
+    _reset: () => {
+      rows.clear();
+      members.clear();
+      queues.clear();
+    },
   };
-});
+};
+
+const dbMock = mockDbFactory();
+jest.mock('../server/db', () => dbMock);
 
 const express  = require('express');
 const request  = require('supertest');
@@ -57,6 +83,11 @@ function buildApp() {
 
 let app;
 beforeEach(() => { app = buildApp(); });
+
+// Clean up mock database after each test to prevent data leakage
+afterEach(() => {
+  dbMock._reset();
+});
 
 // ── FR-01: Room Creation ───────────────────────────────────────────────────
 

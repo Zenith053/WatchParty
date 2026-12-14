@@ -11,7 +11,13 @@ jest.mock('ioredis', () => jest.fn().mockImplementation(() => ({
   on: jest.fn().mockReturnThis(),
 })));
 
-const { query, initDb } = require('../server/memoryDb');
+const memoryDb = require('../server/memoryDb');
+const { query, initDb } = memoryDb;
+
+// Reset database state before each test suite to prevent data leakage
+beforeEach(() => {
+  memoryDb._resetMemoryDb();
+});
 
 describe('memoryDb: initDb', () => {
   test('initialises without error', async () => {

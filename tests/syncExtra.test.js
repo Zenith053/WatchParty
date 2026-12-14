@@ -310,10 +310,11 @@ describe('syncService: SEEK', () => {
     await waitForMsg(h, 'MEMBER_LIST');
     await waitForMsg(g, 'MEMBER_LIST');
 
-    send(h, { type: 'SEEK', position: 120 });
+    send(h, { type: 'SEEK', position: 120, status: 'playing' });
     const msg = await waitForMsg(g, 'SEEK');
     expect(msg).not.toBeNull();
     expect(msg.position).toBe(120);
+    expect(msg.status).toBe('playing');
   });
 });
 
@@ -338,8 +339,70 @@ describe('syncService: SYNC_CHECK', () => {
     openSockets.add(ws);
     send(ws, { type: 'JOIN', roomId: rid, userId: 'sc', role: 'host', displayName: 'H' });
     await waitForMsg(ws, 'MEMBER_LIST');
-    send(ws, { type: 'SYNC_CHECK', position: 30, expected: 30, drift: 0 });
+    send(ws, { type: 'SYNC_CHECK', position: 30, expected: 30, drift: 0, status: 'playing' });
     // No response expected — just verify it doesn't error
     await new Promise((r) => setTimeout(r, 200));
+  });
+
+  test('guest sync check with status is relayed to host', async () => {
+    const rid = `r-syncchk-relay-${Math.random()}`;
+    const host = await connect(port);
+    const guest = await connect(port);
+    openSockets.add(host);
+    openSockets.add(guest);
+
+    send(host, { type: 'JOIN', roomId: rid, userId: 'sch', role: 'host', displayName: 'Host' });
+    send(guest, { type: 'JOIN', roomId: rid, userId: 'scg', role: 'guest', displayName: 'Guest' });
+    await waitForMsg(host, 'MEMBER_LIST');
+    await waitForMsg(guest, 'MEMBER_LIST');
+
+    send(guest, { type: 'SYNC_CHECK', position: 12, expected: 14, drift: 2, status: 'paused' });
+
+    const msg = await waitForMsg(host, 'SYNC_CHECK');
+    expect(msg).toMatchObject({
+      type: 'SYNC_CHECK',
+      userId: 'scg',
+      position: 12,
+      expected: 14,
+      drift: 2,
+      status: 'paused',
+    });
+  });
+
+  test('guest sync request is routed through host back to requester', async () => {
+    const rid = `r-syncreq-${Math.random()}`;
+    const host = await connect(port);
+    const guest = await connect(port);
+    const otherGuest = await connect(port);
+    openSockets.add(host);
+    openSockets.add(guest);
+    openSockets.add(otherGuest);
+
+    send(host, { type: 'JOIN', roomId: rid, userId: 'host-sync', role: 'host', displayName: 'Host' });
+    send(guest, { type: 'JOIN', roomId: rid, userId: 'guest-sync', role: 'guest', displayName: 'Guest' });
+    send(otherGuest, { type: 'JOIN', roomId: rid, userId: 'other-sync', role: 'guest', displayName: 'Other' });
+    await waitForMsg(host, 'MEMBER_LIST');
+    await waitForMsg(guest, 'MEMBER_LIST');
+    await waitForMsg(otherGuest, 'MEMBER_LIST');
+
+    send(guest, { type: 'SYNC_REQUEST' });
+    const request = await waitForMsg(host, 'SYNC_REQUEST');
+    expect(request).toMatchObject({ type: 'SYNC_REQUEST', requestedBy: 'guest-sync' });
+
+    send(host, {
+      type: 'SYNC_RESPONSE',
+      requestedBy: request.requestedBy,
+      position: 42,
+      status: 'playing',
+    });
+
+    const response = await waitForMsg(guest, 'SYNC_RESPONSE');
+    expect(response).toMatchObject({
+      type: 'SYNC_RESPONSE',
+      hostId: 'host-sync',
+      position: 42,
+      status: 'playing',
+    });
+    expect(msgBuffers.get(otherGuest).some(m => m.type === 'SYNC_RESPONSE')).toBe(false);
   });
 });

@@ -6,8 +6,11 @@
 'use strict';
 
 // Mock ioredis BEFORE anything else so stateStore doesn't connect to real Redis
+// Create mutable store for cleanup between tests
+const mockRedisStore = new Map();
+
 jest.mock('ioredis', () => {
-  const store = new Map();
+  const store = mockRedisStore;
   return jest.fn().mockImplementation(() => ({
     hset: jest.fn(async (key, obj) => { store.set(key, { ...obj }); return 'OK'; }),
     hgetall: jest.fn(async (key) => store.get(key) || {}),
@@ -23,6 +26,11 @@ jest.mock('ioredis', () => {
 
 // Import AFTER mocking
 const { setState, getState, deleteState } = require('../server/stateStore');
+
+// Clean up mock Redis store before each test to prevent data leakage
+beforeEach(() => {
+  mockRedisStore.clear();
+});
 
 describe('stateStore: setState + getState', () => {
   test('stores and retrieves a snapshot', async () => {
