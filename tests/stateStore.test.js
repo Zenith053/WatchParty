@@ -1,36 +1,16 @@
 /**
  * tests/stateStore.test.js
  * Unit tests for stateStore.js (NFR-01 Sync Latency, NFR-03 Fault Tolerance)
- * Tests the two-layer playback state store (memory + Redis fallback).
+ * Redis is the only copy of playback state, so every server must agree.
  */
 'use strict';
 
-// Mock ioredis BEFORE anything else so stateStore doesn't connect to real Redis
-// Create mutable store for cleanup between tests
-const mockRedisStore = new Map();
+jest.mock('../server/RedisClient', () => ({ redis: require('./helpers/fakeRedis') }));
 
-jest.mock('ioredis', () => {
-  const store = mockRedisStore;
-  return jest.fn().mockImplementation(() => ({
-    hset: jest.fn(async (key, obj) => { store.set(key, { ...obj }); return 'OK'; }),
-    hgetall: jest.fn(async (key) => store.get(key) || {}),
-    expire: jest.fn(async () => 'OK'),
-    del: jest.fn(async (key) => { store.delete(key); return 1; }),
-    connect: jest.fn().mockResolvedValue(undefined),
-    on: jest.fn(function (event, cb) {
-      if (event === 'connect') setTimeout(() => cb(), 0);
-      return this;
-    }),
-  }));
-});
+const fakeRedis = require('./helpers/fakeRedis');
+const { setState, getState, deleteState, StateStore } = require('../server/stateStore');
 
-// Import AFTER mocking
-const { setState, getState, deleteState } = require('../server/stateStore');
-
-// Clean up mock Redis store before each test to prevent data leakage
-beforeEach(() => {
-  mockRedisStore.clear();
-});
+beforeEach(() => fakeRedis.flushall());
 
 describe('stateStore: setState + getState', () => {
   test('stores and retrieves a snapshot', async () => {
@@ -70,12 +50,28 @@ describe('stateStore: setState + getState', () => {
   });
 });
 
+describe('stateStore: version', () => {
+  test('goes up on every write', async () => {
+    const first = await setState('room', { position: 1 });
+    const second = await setState('room', { position: 2 });
+    expect(second.version).toBe(first.version + 1);
+  });
+
+  test('is still higher after Redis loses its data', async () => {
+    const before = await setState('room', { position: 1 });
+    await new Promise((r) => setTimeout(r, 15));
+    await fakeRedis.flushall();
+    const after = await setState('room', { position: 2 });
+    expect(after.version).toBeGreaterThan(before.version);
+  });
+});
+
 describe('stateStore: deleteState', () => {
   test('removes state for a room', async () => {
     await setState('room-ss-del', { url: 'x', position: 0, status: 'paused' });
     expect(await getState('room-ss-del')).not.toBeNull();
     await deleteState('room-ss-del');
-    // deleteState clears memory layer; this verifies no throw
+    expect(await getState('room-ss-del')).toBeNull();
   });
 
   test('deleteState on non-existent room does not throw', async () => {
@@ -83,56 +79,47 @@ describe('stateStore: deleteState', () => {
   });
 });
 
-describe('stateStore: error coverage', () => {
-  let ss;
-  let mockRedis;
-  beforeAll(async () => {
-    jest.resetModules();
-    mockRedis = {
-      hset: jest.fn().mockRejectedValue(new Error('Redis Down')),
-      hgetall: jest.fn().mockRejectedValue(new Error('Redis Down')),
-      expire: jest.fn().mockRejectedValue(new Error('Redis Down')),
-      del: jest.fn().mockRejectedValue(new Error('Redis Down')),
-      connect: jest.fn().mockResolvedValue(undefined),
-      on: jest.fn(function(event, cb) { 
-        if (event === 'connect') {
-          this.connectCb = cb;
-          setTimeout(() => cb(), 0);
-        }
-        if (event === 'close') this.closeCb = cb;
-        return this; 
-      }),
-    };
-    // Force Redis to fail on ops but succeed on connect
-    jest.doMock('ioredis', () => jest.fn(() => mockRedis));
-    ss = require('../server/stateStore');
-    // Wait for connect
-    await new Promise(r => setTimeout(r, 50));
+// Each StateStore below stands for one server process. They share only Redis.
+describe('stateStore: two servers, one room', () => {
+  let serverA;
+  let serverB;
+  beforeEach(() => {
+    serverA = new StateStore();
+    serverB = new StateStore();
   });
 
-  test('setState handles redis failure gracefully', async () => {
-    await ss.setState('err-room', { url: 'err' });
-    const snap = await ss.getState('err-room');
-    expect(snap.url).toBe('err');
+  test('server B sees a seek made on server A, even after reading earlier', async () => {
+    await serverA.setState('room', { url: 'video-1', position: 0, status: 'paused' });
+    await serverB.getState('room'); // B has now read the old position once
+
+    await serverA.setState('room', { position: 600, status: 'playing' });
+
+    expect(await serverB.getState('room')).toMatchObject({ position: 600, status: 'playing' });
   });
 
-  test('getState fallback to Redis when mem is empty but Redis fails', async () => {
-    // Room not in memory, but exists in Redis (simulated by hgetall rejection)
-    const snap = await ss.getState('room-not-in-mem');
-    expect(snap).toBeNull(); // Should catch error and return null
-  });
+  test('pressing play on server B does not bring back the old video', async () => {
+    await serverA.setState('room', { url: 'video-1', position: 0, status: 'paused' });
+    await serverB.getState('room');
+    await serverA.setState('room', { url: 'video-2', position: 0, status: 'paused' });
 
-  test('redis close event sets redisAvailable to false', () => {
-    if (mockRedis.closeCb) mockRedis.closeCb();
-    // This should cover line 54
+    await serverB.setState('room', { position: 5, status: 'playing' });
+
+    expect(await serverA.getState('room')).toMatchObject({ url: 'video-2', position: 5 });
+    expect(await new StateStore().getState('room')).toMatchObject({ url: 'video-2', position: 5 });
   });
 });
 
-describe('stateStore: init failure coverage', () => {
-  test('handles ioredis require failure', () => {
-    jest.resetModules();
-    jest.doMock('ioredis', () => { throw new Error('not installed'); });
-    const ss2 = require('../server/stateStore');
-    expect(ss2).toBeDefined();
+describe('stateStore: Redis failures', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  // Redis is required, so a failure must reach the caller instead of returning stale data.
+  test('getState passes the error on', async () => {
+    jest.spyOn(fakeRedis, 'hgetall').mockRejectedValue(new Error('Redis down'));
+    await expect(getState('room')).rejects.toThrow('Redis down');
+  });
+
+  test('setState passes the error on', async () => {
+    jest.spyOn(fakeRedis, 'multi').mockImplementation(() => { throw new Error('Redis down'); });
+    await expect(setState('room', { position: 1 })).rejects.toThrow('Redis down');
   });
 });

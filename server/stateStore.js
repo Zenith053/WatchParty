@@ -5,17 +5,18 @@
  *   - Singleton:      StateStore class with lazy initialization
  *   - State Machine:  Validates playback status transitions via RoomStateMachine
  *
- * Storage:
- *   Primary:  Redis hash  (room:{roomId}:state)
- *   L1 Cache: In-memory Map (µs reads for hot path)
+ * Storage: Redis hash (room:{roomId}:state), and nothing else.
+ *   Don't cache this in memory: another server can change it at any time, and
+ *   this server would keep answering with the old position.
  *
  * Redis is REQUIRED — no graceful degradation.
  *
- * Snapshot shape: { url, position, status, updatedAt }
+ * Snapshot shape: { url, position, status, updatedAt, version }
  *   url       – current video URL (normalised embed)
  *   position  – playback position in seconds (float)
  *   status    – 'playing' | 'paused' | 'ended'
  *   updatedAt – ISO timestamp of last write
+ *   version   – goes up on every write, so browsers can ignore older messages
  */
 'use strict';
 
@@ -45,14 +46,6 @@ class StateStore {
     StateStore.#instance = null;
   }
 
-  constructor() {
-    /** @type {Map<string, object>} In-memory L1 cache */
-    this.memStore = new Map();
-
-    /** @type {Map<string, RoomStateMachine>} Per-room state machines */
-    this.machines = new Map();
-  }
-
   /** Redis key for a room's state hash. */
   _redisKey(roomId) {
     return `room:${roomId}:state`;
@@ -64,103 +57,75 @@ class StateStore {
   }
 
   /**
-   * Get or create the state machine for a room.
-   * @param {string} roomId
-   * @param {string} [initialState='idle']
-   * @returns {RoomStateMachine}
+   * Turn a Redis hash (all text) into a snapshot with proper types.
+   * @param {object} raw
+   * @returns {object|null}  null if nothing is stored for the room
    */
-  _getMachine(roomId, initialState = 'idle') {
-    if (!this.machines.has(roomId)) {
-      this.machines.set(roomId, new RoomStateMachine(initialState));
-    }
-    return this.machines.get(roomId);
+  _parse(raw) {
+    if (!raw?.updatedAt) return null;
+    return {
+      url: raw.url || null,
+      position: parseFloat(raw.position ?? 0),
+      status: raw.status || 'paused',
+      updatedAt: raw.updatedAt,
+      version: Number(raw.version ?? 0),
+    };
   }
 
   /**
-   * Write snapshot to Redis (primary) and L1 cache.
-   * Validates state transitions via the RoomStateMachine.
+   * Change some fields of a room's state.
+   * Only the given fields are written, so a change made by another server
+   * (e.g. a new url) is never overwritten with an old value.
    *
    * @param {string} roomId
-   * @param {object} snapshot  Partial or full snapshot; merged with existing.
+   * @param {object} changes  Any of { url, position, status }
+   * @returns {Promise<object>}  The full snapshot after the change
    */
-  async setState(roomId, snapshot) {
-    // State Machine validation: if a status change is requested, validate it
-    if (snapshot.status) {
-      const existing = this.memStore.get(roomId);
-      const currentStatus = existing?.status ?? 'idle';
-      const machine = this._getMachine(roomId, currentStatus);
+  async setState(roomId, changes) {
+    const key = this._redisKey(roomId);
 
-      // Sync machine state with stored state (handles edge cases)
-      if (machine.state !== currentStatus) {
-        try {
-          machine.transition(currentStatus);
-        } catch {
-          // If we can't sync, reset the machine to current state
-          this.machines.set(roomId, new RoomStateMachine(
-            ['idle', 'paused', 'playing', 'ended'].includes(currentStatus) ? currentStatus : 'idle'
-          ));
-        }
-      }
+    // multi() runs these as one unit: no other server's write can land in between.
+    const results = await redis.multi()
+      .hget(key, 'status')
+      .hset(key, { ...changes, updatedAt: new Date().toISOString() })
+      // Start from the clock, not from 0: if Redis loses its data, the new versions
+      // must still be higher than the ones browsers have already seen.
+      .hsetnx(key, 'version', Date.now())
+      .hincrby(key, 'version', 1)
+      .expire(key, this.REDIS_TTL)
+      .hgetall(key)
+      .exec();
 
-      // Validate the requested transition
-      try {
-        machine.transition(snapshot.status);
-      } catch (err) {
-        console.warn(`[stateStore] ${err.message} — allowing anyway for backward compat`);
-        this.machines.set(roomId, new RoomStateMachine(snapshot.status));
-      }
+    const failed = results.find(([err]) => err);
+    if (failed) throw failed[0];
+
+    const previousStatus = results[0][1];
+    const snapshot = this._parse(results.at(-1)[1]);
+    if (changes.status) this._warnIfUnexpected(roomId, previousStatus, changes.status);
+    return snapshot;
+  }
+
+  /** Log unusual status changes. They are allowed, for backward compatibility. */
+  _warnIfUnexpected(roomId, from, to) {
+    const machine = new RoomStateMachine(from || 'idle');
+    if (!machine.canTransition(to)) {
+      console.warn(`[stateStore] Unexpected status change in room ${roomId}: ${machine.state} → ${to}`);
     }
-
-    const existing = this.memStore.get(roomId) ?? {};
-    const next = { ...existing, ...snapshot, updatedAt: new Date().toISOString() };
-
-    // Write to Redis first (primary)
-    const redisData = {};
-    for (const [k, v] of Object.entries(next)) {
-      redisData[k] = String(v ?? '');
-    }
-    await redis.hset(this._redisKey(roomId), redisData);
-    await redis.expire(this._redisKey(roomId), this.REDIS_TTL);
-
-    // Update L1 cache
-    this.memStore.set(roomId, next);
-
-    return next;
   }
 
   /**
-   * Read snapshot — L1 cache first, Redis on miss.
+   * Read a room's current state.
    * @param {string} roomId
-   * @returns {object|null}
+   * @returns {Promise<object|null>}
    */
   async getState(roomId) {
-    // Try L1 cache first (µs reads)
-    const mem = this.memStore.get(roomId);
-    if (mem) return mem;
-
-    // Cache miss → read from Redis (primary)
-    const raw = await redis.hgetall(this._redisKey(roomId));
-    if (raw && raw.url) {
-      const snap = {
-        url: raw.url,
-        position: parseFloat(raw.position ?? 0),
-        status: raw.status ?? 'paused',
-        updatedAt: raw.updatedAt,
-      };
-      // Populate L1 cache
-      this.memStore.set(roomId, snap);
-      return snap;
-    }
-
-    return null;
+    return this._parse(await redis.hgetall(this._redisKey(roomId)));
   }
 
   /**
    * Remove state for a room (called when room is deleted / expired).
    */
   async deleteState(roomId) {
-    this.memStore.delete(roomId);
-    this.machines.delete(roomId);
     await redis.del(this._redisKey(roomId));
   }
 }

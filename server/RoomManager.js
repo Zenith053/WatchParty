@@ -271,6 +271,21 @@ class RoomManager {
     if (ws) this.send(ws, obj);
   }
 
+  /** Ids of the rooms that have at least one client on this server. */
+  localRoomIds() {
+    return [...this.localWs.keys()];
+  }
+
+  /** Send to this server's own clients in a room, without going through Pub/Sub. */
+  sendToLocalClients(roomId, obj) {
+    for (const ws of this.localWs.get(roomId)?.values() ?? []) this.send(ws, obj);
+  }
+
+  /** Run a handler each time the Pub/Sub connection is (re)established. */
+  onSubscriberReady(handler) {
+    this._sub.on('ready', handler);
+  }
+
   // ── Room Lifecycle ────────────────────────────────────────────────────
 
   /**

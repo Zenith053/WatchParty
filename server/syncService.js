@@ -43,6 +43,7 @@
  *
  *   Server → Client:
  *     { type: 'PLAY',         position }
+ *     { type: 'STATE',        url, effectivePosition, status, version }  (every 5 s)
  *     { type: 'PAUSE',        position }
  *     { type: 'SEEK',         position }
  *     { type: 'LOAD',         url }
@@ -75,6 +76,7 @@ const roomManager = new RoomManager();
 const chatService = new ChatService();
 
 const HOST_MIGRATION_DELAY_MS = 2_500; // promote within 3 s (NFR-03)
+const RESYNC_INTERVAL_MS = 5_000;      // longest a client stays wrong after a lost message
 
 /**
  * RESET function ONLY for testing purposes to avoid cross-test state leakage.
@@ -120,13 +122,13 @@ async function playNextFromQueue(roomId) {
     }
 
     const url = normaliseUrl(entry.url) || entry.url;
-    await setState(roomId, { url, position: 0, status: 'playing' });
+    const { version } = await setState(roomId, { url, position: 0, status: 'playing' });
     await clearSkipVotes(roomId);
 
-    await roomManager.broadcast(roomId, { type: 'LOAD', url });
+    await roomManager.broadcast(roomId, { type: 'LOAD', url, version });
     // Auto-play after a brief delay for iframe load
     setTimeout(async () => {
-      await roomManager.broadcast(roomId, { type: 'PLAY', position: 0 });
+      await roomManager.broadcast(roomId, { type: 'PLAY', position: 0, version });
     }, 500);
 
     await broadcastQueue(roomId);
@@ -137,6 +139,36 @@ async function playNextFromQueue(roomId) {
   } catch (err) {
     console.error('[sync] playNextFromQueue error:', err.message);
   }
+}
+
+// ── Resync (repairs lost Pub/Sub messages) ─────────────────────────────────
+
+let resyncing = false;
+
+/**
+ * Send every local client the current state of its room, read fresh from Redis.
+ * Pub/Sub can lose a PLAY or PAUSE, but the change itself is always saved first.
+ * This goes straight to our own clients, so a Pub/Sub problem can't break it.
+ */
+async function resyncLocalRooms() {
+  if (resyncing) return; // the last run is still waiting for Redis
+  resyncing = true;
+  try {
+    await Promise.all(roomManager.localRoomIds().map(async (roomId) => {
+      const snap = await getState(roomId);
+      if (snap?.url) roomManager.sendToLocalClients(roomId, { type: 'STATE', ...buildPlaybackClock(snap) });
+    }));
+  } catch (err) {
+    console.error('[sync] resync failed, will try again:', err.message);
+  } finally {
+    resyncing = false;
+  }
+}
+
+/** Resync on a timer, and at once when the Pub/Sub connection comes back. */
+function startResync() {
+  setInterval(resyncLocalRooms, RESYNC_INTERVAL_MS).unref();
+  roomManager.onSubscriberReady(resyncLocalRooms);
 }
 
 // ── Host Migration (FR-07 / NFR-03) ────────────────────────────────────────
@@ -341,4 +373,4 @@ function handleConnection(ws, _req) {
   });
 }
 
-module.exports = { handleConnection, _resetSyncService };
+module.exports = { handleConnection, startResync, _resetSyncService };

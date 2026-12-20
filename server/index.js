@@ -19,9 +19,10 @@ const { ensureReady: ensureRedis } = require('./RedisClient');
 const { initDb }          = require('./db');
 const { router, staticMiddleware } = require('./gateway');
 const { validateInviteToken } = require('./roomService');
-const { handleConnection }   = require('./syncService');
+const { handleConnection, startResync } = require('./syncService');
 
-const PORT = parseInt(process.env.WP_PORT ?? '3000', 10);
+// Hosts such as Render assign PORT, so it comes before our own WP_PORT.
+const PORT = parseInt(process.env.PORT ?? process.env.WP_PORT ?? '3000', 10);
 
 async function main() {
   // 1. Verify Redis is reachable (REQUIRED for scaling)
@@ -77,6 +78,7 @@ async function main() {
   });
 
   wss.on('connection', handleConnection);
+  startResync();
 
   // 5. Start listening
   server.listen(PORT, () => {

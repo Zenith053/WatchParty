@@ -18,17 +18,15 @@ const Redis = require('ioredis');
 
 const REDIS_URL = process.env.WP_REDIS_URL || 'redis://localhost:6379';
 
+// Keep retrying for as long as it takes. If we gave up, this server would stay cut off
+// until someone restarted it, even after Redis came back.
+const retryStrategy = (times) => Math.min(times * 500, 3000);
+
 // ── Main client (for commands) ────────────────────────────────────────────
 
 const redis = new Redis(REDIS_URL, {
   maxRetriesPerRequest: 3,
-  retryStrategy(times) {
-    if (times > 5) {
-      console.error('[RedisClient] Max retries reached — giving up');
-      return null;
-    }
-    return Math.min(times * 500, 3000);
-  },
+  retryStrategy,
   connectTimeout: 5000,
   lazyConnect: false,
 });
@@ -52,10 +50,7 @@ redis.on('error', (err) => {
 function createSub() {
   const sub = new Redis(REDIS_URL, {
     maxRetriesPerRequest: 3,
-    retryStrategy(times) {
-      if (times > 5) return null;
-      return Math.min(times * 500, 3000);
-    },
+    retryStrategy,
     connectTimeout: 5000,
     lazyConnect: false,
   });

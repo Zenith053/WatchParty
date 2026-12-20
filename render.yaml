@@ -1,0 +1,37 @@
+# Render Blueprint: web service + Redis + PostgreSQL, all on the free plan.
+# In the Render Dashboard: New > Blueprint > connect this repo.
+services:
+  - type: web
+    name: watchparty
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: WP_NODE_ENV
+        value: production
+      - key: WP_REDIS_URL
+        fromService:
+          type: keyvalue
+          name: watchparty-redis
+          property: connectionString
+      - key: WP_DATABASE_URL
+        fromDatabase:
+          name: watchparty-db
+          property: connectionString
+
+  - type: keyvalue
+    name: watchparty-redis
+    plan: free
+    region: singapore
+    ipAllowList: [] # reachable only from our own Render services
+    maxmemoryPolicy: noeviction # never silently drop live room data
+
+databases:
+  - name: watchparty-db
+    plan: free
+    region: singapore
