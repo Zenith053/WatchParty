@@ -4,15 +4,15 @@
  * Extracted from syncService.js and LoadCommand.js to eliminate
  * duplicated normaliseUrl() logic (Design Smell #4 — Type-1 Clone).
  *
- * The website-specific rules live in the URL adapters under
- * public/js/sources/. The browser loads the same files, so the server and
+ * The website-specific rules live in the video adapters under
+ * public/js/adapters/. The browser loads the same files, so the server and
  * the client always agree on what a link means. This file only asks the
- * adapter registry; it knows nothing about any one website.
+ * adapter registry (static link methods; no player runs on the server).
  */
 'use strict';
 
-const VideoSources = require('../public/js/sources/videoSources');
-const YouTubeSource = require('../public/js/sources/youtubeSource');
+const VideoAdapters = require('../public/js/adapters/adapters');
+const YouTubeAdapter = require('../public/js/adapters/YouTubeAdapter');
 
 /**
  * Turn a pasted link into the URL we store in the room state.
@@ -29,7 +29,7 @@ function normaliseUrl(raw) {
   } catch {
     return null;
   }
-  return VideoSources.normalize(raw) ?? raw;
+  return VideoAdapters.normalize(raw) ?? raw;
 }
 
 /**
@@ -39,7 +39,7 @@ function normaliseUrl(raw) {
  * @returns {boolean}
  */
 function isSupportedVideoUrl(raw) {
-  return VideoSources.isSupported(raw);
+  return VideoAdapters.isSupported(raw);
 }
 
 /**
@@ -50,7 +50,7 @@ function isSupportedVideoUrl(raw) {
  * @returns {boolean}
  */
 function isYouTubeVideoUrl(raw) {
-  return YouTubeSource.canHandle(raw);
+  return YouTubeAdapter.canHandle(raw);
 }
 
 module.exports = { normaliseUrl, isSupportedVideoUrl, isYouTubeVideoUrl };

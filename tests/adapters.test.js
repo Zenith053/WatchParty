@@ -4,9 +4,14 @@
  */
 'use strict';
 
+// The commands import the Redis-backed stores; these tests only call validate().
+jest.mock('../server/stateStore', () => ({}));
+jest.mock('../server/queueService', () => ({}));
+
 const VideoAdapter = require('../public/js/adapters/VideoAdapter');
 const YouTubeAdapter = require('../public/js/adapters/YouTubeAdapter');
 const VideoAdapters = require('../public/js/adapters/adapters');
+const { normaliseUrl, isSupportedVideoUrl } = require('../server/urlUtils');
 
 const ID = 'dQw4w9WgXcQ';
 
@@ -183,5 +188,38 @@ describe('VideoAdapters registry', () => {
     expect(VideoAdapters.parse('https://vimeo.com/12345')).toBeNull();
     expect(VideoAdapters.normalize('https://vimeo.com/12345')).toBeNull();
     expect(VideoAdapters.isSupported('https://vimeo.com/12345')).toBe(false);
+  });
+});
+
+describe('server urlUtils uses the registry', () => {
+  test('normaliseUrl keeps Shorts as Shorts', () => {
+    expect(normaliseUrl(`https://youtube.com/shorts/${ID}?feature=share`))
+      .toBe(`https://www.youtube.com/shorts/${ID}`);
+  });
+
+  test('isSupportedVideoUrl accepts Shorts and rejects unknown websites', () => {
+    expect(isSupportedVideoUrl(`https://www.youtube.com/shorts/${ID}`)).toBe(true);
+    expect(isSupportedVideoUrl('https://vimeo.com/12345')).toBe(false);
+  });
+});
+
+describe('commands accept Shorts and reject unknown websites', () => {
+  const LoadCommand = require('../server/commands/LoadCommand');
+  const QueueAddCommand = require('../server/commands/QueueAddCommand');
+  const hostCtx = { roomId: 'r1', userId: 'u1', userRole: 'host' };
+
+  test('LOAD accepts a Short', () => {
+    const cmd = new LoadCommand(hostCtx);
+    expect(cmd.validate({ url: `https://www.youtube.com/shorts/${ID}` })).toEqual({ valid: true });
+  });
+
+  test('LOAD rejects a website we have no adapter for', () => {
+    const cmd = new LoadCommand(hostCtx);
+    expect(cmd.validate({ url: 'https://vimeo.com/12345' }).valid).toBe(false);
+  });
+
+  test('QUEUE_ADD accepts a Short', () => {
+    const cmd = new QueueAddCommand({ ...hostCtx, userRole: 'guest' });
+    expect(cmd.validate({ url: `https://youtube.com/shorts/${ID}?feature=share` })).toEqual({ valid: true });
   });
 });

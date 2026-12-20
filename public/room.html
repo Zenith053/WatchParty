@@ -816,10 +816,10 @@
 
   <!-- YouTube IFrame API -->
   <script src="https://www.youtube.com/iframe_api"></script>
-  <!-- Video adapters: URL adapters (shared with the server), then player adapters -->
-  <script src="/js/sources/youtubeSource.js"></script>
-  <script src="/js/sources/videoSources.js"></script>
-  <script src="/js/players/youtubePlayer.js"></script>
+  <!-- Video adapters: the interface, one adapter per website, then the registry -->
+  <script src="/js/adapters/VideoAdapter.js"></script>
+  <script src="/js/adapters/YouTubeAdapter.js"></script>
+  <script src="/js/adapters/adapters.js"></script>
   <script src="/js/room.js"></script>
 </body>
 </html>

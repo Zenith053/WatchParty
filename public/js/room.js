@@ -141,11 +141,11 @@ function fmt(s) {
 // ══════════════════════════════════════════════════════════════════════════
 // Video player
 //
-// room.js never talks to a website's player directly. It uses:
-//   VideoSources (/js/sources/)  → reads a link: { source, videoId, kind }
-//   VideoPlayers (/js/players/)  → one player adapter per website
+// room.js never talks to a website's player directly. It asks the registry
+// VideoAdapters (/js/adapters/) for the website's adapter, which reads the
+// link ({ source, videoId, kind }) and drives that website's player.
 // ══════════════════════════════════════════════════════════════════════════
-let player         = null;   // player adapter for the current website
+let player         = null;   // adapter for the current website's player
 let activeVideo    = null;   // { source, videoId, kind } of the room's video
 let playerBroken   = false;  // the player crashed (YouTube error 5); rebuilt on Sync Now
 let seekPending    = false;  // user is actively dragging
@@ -499,7 +499,7 @@ function destroyPlayer() {
 
 // Ask the right player adapter to play this video, creating the player if needed.
 function loadVideoIntoPlayer(video) {
-  const Player = window.VideoPlayers?.[video.source];
+  const Player = VideoAdapters.get(video.source);
   if (!Player) {
     toast('This video link is not supported.', 'error');
     return false;
@@ -536,8 +536,8 @@ function rebuildPlayer() {
 }
 
 function createPlayer(videoUrl) {
-  const video = VideoSources.parse(videoUrl);
-  if (!video || !window.VideoPlayers?.[video.source]) {
+  const video = VideoAdapters.parse(videoUrl);
+  if (!video) {
     toast('This video link is not supported.', 'error');
     return false;
   }
@@ -989,7 +989,7 @@ function renderQueue(queue) {
  * Extract a human-readable label from a video URL.
  */
 function extractVideoLabel(url) {
-  const source = VideoSources.findSource(url);
+  const source = VideoAdapters.find(url);
   if (source) {
     const video = source.parse(url);
     return `${source.label}${video.kind === 'short' ? ' Short' : ''} · ${video.videoId}`;
@@ -1402,7 +1402,7 @@ function handleSyncResponse(msg) {
   if (playerBroken) rebuildPlayer();
 
   // The host loaded another video and we missed it: switch to it like a late joiner.
-  const video = VideoSources.parse(msg.url);
+  const video = VideoAdapters.parse(msg.url);
   if (video && !isSameVideo(video, activeVideo)) {
     handleMessage({ ...msg, type: 'CATCHUP' });
     isManualSyncRequest = false;
