@@ -1,7 +1,7 @@
 /**
  * room.js — WebSocket client for the WatchParty room page
  *
- * FR-02: Applies host PLAY/PAUSE/SEEK to the YouTube IFrame player
+ * FR-02: Applies host PLAY/PAUSE/SEEK to the video player (via a player adapter)
  * FR-03: Handles CATCHUP message → seeks to current position on join
  * FR-04: Role-gates controls (host shows controls bar; guest sees message)
  * FR-05: Queue management — add, upvote, remove entries
@@ -100,7 +100,7 @@ function applyRoleUI() {
   roleBadge.textContent = role === 'host' ? '👑 Host' : role === 'co-host' ? '⭐ Co-Host' : '👤 Guest';
 
   urlSection.classList.toggle('hidden', !isHost);
-  hostControls.classList.toggle('hidden', !isHost);
+  hostControls.classList.remove('hidden'); // guests get Play/Pause too, for their own video
   hostSeek.classList.remove('hidden');
   guestMsg.classList.toggle('hidden',  isHost);
   seekBar.disabled = !isHost;
@@ -139,10 +139,15 @@ function fmt(s) {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// YouTube IFrame Player
+// Video player
+//
+// room.js never talks to a website's player directly. It uses:
+//   VideoSources (/js/sources/)  → reads a link: { source, videoId, kind }
+//   VideoPlayers (/js/players/)  → one player adapter per website
 // ══════════════════════════════════════════════════════════════════════════
-let ytPlayer       = null;
-let ytReady        = false;
+let player         = null;   // player adapter for the current website
+let activeVideo    = null;   // { source, videoId, kind } of the room's video
+let playerBroken   = false;  // the player crashed (YouTube error 5); rebuilt on Sync Now
 let seekPending    = false;  // user is actively dragging
 let poller         = null;   // seek-bar update interval
 let syncVerificationTimer = null;  // verify guest sync (NEW)
@@ -150,8 +155,6 @@ let endedReportedForCurrentVideo = false;
 let playerReady    = false;
 let playerVideoReady = false;
 let playerSeekable = false;  // can actually seek (NEW)
-let activeVideoId  = null;
-let pendingVideoId = null;
 let pendingPlayerState = null;
 let pendingCatchupFlash = false;
 let pendingRetryTimer = null;  // retry backoff timer (NEW)
@@ -164,7 +167,7 @@ let lastPollTs = 0;
 let lastBroadcastSeekAt = 0;
 let lastIdleCheckAt = 0;       // track idle for periodic sync (NEW)
 let lastServerSync = 0;        // track last full server sync (NEW)
-let lastKnownServerSequence = 0;  // track command sequence for verification (NEW)
+let lastStateVersion = 0;      // newest playback version applied so far
 let lastSyncMessageTime = 0;   // track when last sync message arrived (NEW)
 let lastPositionUpdateTime = 0;   // track when position was last officially updated (NEW)
 let lastPositionValue = 0;   // track the position value at last update (NEW)
@@ -178,47 +181,16 @@ const SUPPRESS_WINDOW_SHORT = 400;  // short suppress for same command (NEW)
 const ALLOWED_SYNC_DRIFT = 0.5;  // max allowed drift before resync (NEW)
 const SYNC_VERIFY_INTERVAL = 5000;  // verify sync every 10s (NEW)
 
-// Called by YouTube IFrame API when script loads
-window.onYouTubeIframeAPIReady = () => {
-  ytReady = true;
-  maybeLoadPendingVideo();
-};
-
-function extractYouTubeVideoId(rawUrl) {
-  if (!rawUrl) return null;
-
-  if (/^[a-zA-Z0-9_-]{11}$/.test(rawUrl)) {
-    return rawUrl;
-  }
-
-  try {
-    const url = new URL(rawUrl);
-    if (url.hostname === 'youtu.be') {
-      return url.pathname.slice(1) || null;
-    }
-
-    if (url.searchParams.get('v')) {
-      return url.searchParams.get('v');
-    }
-
-    const parts = url.pathname.split('/').filter(Boolean);
-    const embedIndex = parts.indexOf('embed');
-    if (embedIndex !== -1 && parts[embedIndex + 1]) {
-      return parts[embedIndex + 1];
-    }
-  } catch {
-    return null;                        
-  }
-
-  return null;
+function isSameVideo(a, b) {
+  return !!a && !!b && a.source === b.source && a.videoId === b.videoId;
 }
 
 function syncPlayerSnapshot() {
-  if (!ytPlayer || !playerReady) return;
+  if (!player || !playerReady) return;
 
   try {
-    const currentTime = ytPlayer.getCurrentTime();
-    const duration = ytPlayer.getDuration();
+    const currentTime = player.getCurrentTime();
+    const duration = player.getDuration();
 
     if (Number.isFinite(currentTime) && currentTime >= 0) {
       localPosition = currentTime;
@@ -235,9 +207,9 @@ function syncPlayerSnapshot() {
 }
 
 function getPlayerTime() {
-  if (!ytPlayer || !playerReady) {
+  if (!player || !playerReady) {
     console.warn("[PlayerTime] Fallback → player not ready", {
-      ytPlayer: !!ytPlayer,
+      player: !!player,
       playerReady,
       localPosition
     });
@@ -245,7 +217,7 @@ function getPlayerTime() {
   }
 
   try {
-    const currentTime = ytPlayer.getCurrentTime();
+    const currentTime = player.getCurrentTime();
 
     if (Number.isFinite(currentTime) && currentTime >= 0) {
       return currentTime;
@@ -267,9 +239,9 @@ function getPlayerTime() {
 }
 
 function getPlayerDuration() {
-  if (!ytPlayer || !playerReady) {
+  if (!player || !playerReady) {
     console.warn("[PlayerDuration] Fallback → player not ready", {
-      ytPlayer: !!ytPlayer,
+      player: !!player,
       playerReady,
       localDuration
     });
@@ -277,7 +249,7 @@ function getPlayerDuration() {
   }
 
   try {
-    const duration = ytPlayer.getDuration();
+    const duration = player.getDuration();
 
     if (Number.isFinite(duration) && duration > 0) {
       return duration;
@@ -369,7 +341,7 @@ function broadcastHostPlayback(type, position = getCanonicalPosition()) {
 }
 
 function canApplyPlayerState() {
-  return ytPlayer && playerReady && playerVideoReady && playerSeekable;
+  return player && playerReady && playerVideoReady && playerSeekable;
 }
 
 function clampPosition(position, duration = localDuration) {
@@ -412,18 +384,16 @@ function flushPendingPlayerState() {
       if (duration > 0) localDuration = duration;
       const pos = clampPosition(nextState.position, duration);
       logSync(`[SEEK-APPLY] Seeking to ${pos.toFixed(1)}s`);
-      ytPlayer.seekTo(pos, true);
+      player.seekTo(pos);
       localPosition = pos;
     }
 
     if (nextState.status === 'playing') {
       logSync(`[PLAY-APPLY]`);
-      console.log("before play", ytPlayer.getPlayerState());
-      ytPlayer.playVideo();
-      console.log("after play", ytPlayer.getPlayerState());
+      player.play();
     } else if (nextState.status === 'paused') {
       logSync(`[PAUSE-APPLY]`);
-      ytPlayer.pauseVideo();
+      player.pause();
     }
   } catch (err) {
     logSync(`[ERROR] Failed to apply state:`, err.message);
@@ -448,15 +418,13 @@ function queuePlayerState(nextState, options = {}) {
   flushPendingPlayerState();
 }
 
-function handlePlayerReady(event) {
+function handlePlayerReady({ videoReady = true } = {}) {
   playerReady = true;
-  playerVideoReady = true;
-  playerSeekable = true;  // Player is ready to seek
-  pendingVideoId = null;
-  const iframe = videoFrame?.querySelector('iframe');
-  iframe?.setAttribute('tabindex', '-1');
-  logSync(`[PLAYER-READY]`);
-  logSync("iframe allow:", event.target.getIframe().allow);
+  // videoReady is false if the adapter is still switching to a newer video;
+  // the next 'cued' state change then marks it ready.
+  playerVideoReady = videoReady;
+  playerSeekable = videoReady;
+  logSync(`[PLAYER-READY] videoReady=${videoReady}`);
   startSeekPoller();
   syncPlayerSnapshot();
   lastPolledPosition = getPlayerTime();
@@ -471,42 +439,22 @@ function handlePlayerReady(event) {
       flushPendingPlayerState();
     }
   }, 100);
-
-  // If a newer load request arrived while the API was initialising, honour it now.
-  if (activeVideoId && extractYouTubeVideoId(event.target.getVideoUrl?.() ?? '') !== activeVideoId) {
-    pendingVideoId = activeVideoId;
-    playerVideoReady = false;
-    playerSeekable = false;
-    maybeLoadPendingVideo();
-  }
 }
 
-function handlePlayerStateChange(event) {
-  const state = event.data;
-  const stateNames = {
-    [-1]: 'UNSTARTED',
-    [0]: 'ENDED',
-    [1]: 'PLAYING',
-    [2]: 'PAUSED',
-    [3]: 'BUFFERING',
-    [5]: 'CUED'
-  };
+// state is one of the adapter's names: unstarted, playing, paused, buffering, ended, cued
+function handlePlayerStateChange(state) {
+  logSync(`[STATE-CHANGE] ${state}`);
 
-  logSync(`[STATE-CHANGE] ${stateNames[state] || state}`);
-
-  if (state === YT.PlayerState.CUED ||
-      state === YT.PlayerState.PLAYING ||
-      state === YT.PlayerState.PAUSED ||
-      state === YT.PlayerState.BUFFERING) {
+  if (['cued', 'playing', 'paused', 'buffering'].includes(state)) {
     playerVideoReady = true;
     playerSeekable = true;
     syncPlayerSnapshot();
     flushPendingPlayerState();
   }
 
-  if (state === YT.PlayerState.PLAYING) {
+  if (state === 'playing') {
     endedReportedForCurrentVideo = false;
-  } else if (state === YT.PlayerState.ENDED) {
+  } else if (state === 'ended') {
     localStatus = 'ended';
     btnPlayPause.textContent = '▶';
 
@@ -520,72 +468,88 @@ function handlePlayerStateChange(event) {
   syncPlayerSnapshot();
 }
 
-function handlePlayerError(event) {
-  console.error('[room.js] YT player error', event.data);
-  toast('Could not load this YouTube video.', 'error');
-}
-
-function maybeLoadPendingVideo() {
-  if (!ytReady || !pendingVideoId) return;
-
-  if (!ytPlayer) {
-    activeVideoId = pendingVideoId;
-    logSync(`[INIT-PLAYER] Creating YouTube player for ${activeVideoId}`);
-    ytPlayer = new window.YT.Player('video-frame', {
-      width: '100%',
-      height: '100%',
-      videoId: activeVideoId,
-      host: 'https://www.youtube-nocookie.com',
-      playerVars: {
-        rel: 0,
-        controls: 0,
-        disablekb: 1,
-        modestbranding: 1,
-        playsinline: 1,
-        origin: location.origin,
-      },
-      events: {
-        onReady: handlePlayerReady,
-        onStateChange: handlePlayerStateChange,
-        onError: handlePlayerError,
-      },
-    });
+function handlePlayerError({ code, crashed }) {
+  console.error('[room.js] player error', code);
+  // crashed: the player itself failed (YouTube error 5, seen after far seeks).
+  // It stays dead until it is rebuilt. Otherwise the video can't be played at all.
+  if (crashed) {
+    playerBroken = true;
+    toast('Video stopped. Press Sync Now to restart it.', 'error');
     return;
   }
+  toast('Could not load this video.', 'error');
+}
 
-  if (!playerReady) return;
-
-  activeVideoId = pendingVideoId;
-  pendingVideoId = null;
-  playerVideoReady = false;
-  playerSeekable = false;
-  logSync(`[CUE-VIDEO] Cueing ${activeVideoId}`);
-
-  try {
-    ytPlayer.cueVideoById({
-      videoId: activeVideoId,
-      startSeconds: 0,
-    });
-  } catch (err) {
-    logSync(`[ERROR] Failed to cue video: ${err.message}`);
+// The website's player replaces #video-frame; put a fresh one back if it is gone.
+function ensureVideoFrame() {
+  if (!document.getElementById('video-frame')) {
+    const frame = document.createElement('div');
+    frame.id = 'video-frame';
+    videoShell.prepend(frame);
   }
 }
 
-function createPlayer(videoUrl) {
-  const videoId = extractYouTubeVideoId(videoUrl);
-  if (!videoId) {
-    toast('Only YouTube videos are supported right now.', 'error');
+function destroyPlayer() {
+  try { player?.destroy(); } catch { /* already gone */ }
+  player = null;
+  playerReady = false;
+  playerVideoReady = false;
+  playerSeekable = false;
+}
+
+// Ask the right player adapter to play this video, creating the player if needed.
+function loadVideoIntoPlayer(video) {
+  const Player = window.VideoPlayers?.[video.source];
+  if (!Player) {
+    toast('This video link is not supported.', 'error');
     return false;
   }
 
-  logSync(`[CREATE-PLAYER] Loading video ${videoId}`);
+  if (player && player.source !== video.source) destroyPlayer();
+
+  if (!player) {
+    ensureVideoFrame();
+    logSync(`[INIT-PLAYER] Creating ${video.source} player for ${video.videoId}`);
+    player = new Player('video-frame', {
+      onReady: handlePlayerReady,
+      onStateChange: handlePlayerStateChange,
+      onError: handlePlayerError,
+    });
+  } else {
+    logSync(`[CUE-VIDEO] Cueing ${video.videoId}`);
+  }
+
+  try {
+    player.load(video.videoId);
+  } catch (err) {
+    logSync(`[ERROR] Failed to load video: ${err.message}`);
+  }
+  return true;
+}
+
+// Throw away a dead player and build a fresh one for the same video.
+function rebuildPlayer() {
+  logSync(`[REBUILD-PLAYER] Replacing dead player for ${activeVideo?.videoId}`);
+  playerBroken = false;
+  destroyPlayer();
+  if (activeVideo) loadVideoIntoPlayer(activeVideo);
+}
+
+function createPlayer(videoUrl) {
+  const video = VideoSources.parse(videoUrl);
+  if (!video || !window.VideoPlayers?.[video.source]) {
+    toast('This video link is not supported.', 'error');
+    return false;
+  }
+
+  logSync(`[CREATE-PLAYER] Loading ${video.source} ${video.kind} ${video.videoId}`);
   emptyState.classList.add('hidden');
   videoShell.classList.remove('hidden');
+  videoShell.dataset.kind = video.kind;  // 'short' → upright 9:16 frame (see room.html)
   endedReportedForCurrentVideo = false;
   playerVideoReady = false;
   playerSeekable = false;
-  pendingVideoId = videoId;
-  activeVideoId = videoId;
+  activeVideo = video;
   localDuration = 0;
   lastPolledPosition = 0;
   lastPollTs = Date.now();
@@ -609,7 +573,7 @@ function createPlayer(videoUrl) {
     syncVerificationTimer = null;
   }
 
-  maybeLoadPendingVideo();
+  loadVideoIntoPlayer(video);
   startSeekPoller();
   startSyncVerification();  // Start verifying guest sync
   
@@ -629,7 +593,7 @@ function createPlayer(videoUrl) {
 function createClickBlocker() {
   if (!isHostController()) return;
   
-  // Create transparent overlay to handle YouTube's click pause/play
+  // Create transparent overlay to handle the player's own click pause/play
   let blocker = document.getElementById('video-click-blocker');
   if (blocker) blocker.remove();
   
@@ -666,7 +630,7 @@ function createClickBlocker() {
 function startSeekPoller() {
   if (poller) clearInterval(poller);
   poller = setInterval(() => {
-    if (!ytPlayer || !playerReady || !playerVideoReady || seekPending) return;
+    if (!player || !playerReady || !playerVideoReady || seekPending) return;
     syncPlayerSnapshot();
 
     const now = Date.now();
@@ -815,6 +779,10 @@ function connect() {
 // ── Incoming message handler ──────────────────────────────────────────────
 function handleMessage(msg) {
   logSync(`[RCV-${msg.type}]`, msg);
+
+  // Playback messages carry a version. An older one arrived late: ignore it.
+  if (msg.version < lastStateVersion) return;
+  if (msg.version) lastStateVersion = msg.version;
   
   switch (msg.type) {
 
@@ -857,6 +825,11 @@ function handleMessage(msg) {
         ...(['playing', 'paused', 'ended'].includes(msg.status) ? { status: msg.status } : {}),
       });
       updateSeekBar();
+      break;
+
+    // Current room state, sent every few seconds. Ignored on purpose:
+    // players only move to the room's time when someone presses "Sync Now".
+    case 'STATE':
       break;
 
     // New video loaded by host
@@ -904,6 +877,11 @@ function handleMessage(msg) {
       renderChatReaction(msg);
       break;
 
+    // FR-10: Earlier messages, sent once when we join or reconnect
+    case 'CHAT_HISTORY':
+      renderChatHistory(msg.messages ?? []);
+      break;
+
     // FR-05: Queue is empty (no next video)
     case 'QUEUE_EMPTY':
       toast('Queue is empty — no next video.', 'info');
@@ -943,7 +921,7 @@ function renderMembers(members) {
     const roleLabel  = m.role === 'host' ? '👑 Host' : m.role === 'co-host' ? '⭐ Co-Host' : 'Guest';
     el.innerHTML = `
       <div class="member-avatar" aria-hidden="true">${initial}</div>
-      <span class="member-name">${m.displayName ?? 'Guest'}</span>
+      <span class="member-name">${escapeHtml(m.displayName ?? 'Guest')}</span>
       <span class="badge ${badgeClass}">${roleLabel}</span>
     `;
     memberList.appendChild(el);
@@ -985,8 +963,8 @@ function renderQueue(queue) {
     el.innerHTML = `
       <span class="queue-rank">#${idx + 1}</span>
       <div class="queue-info">
-        <span class="queue-url" title="${entry.url}">${displayUrl}</span>
-        <span class="queue-meta">Added by ${entry.added_by === userId ? 'you' : entry.added_by?.slice(0, 8) + '…'}</span>
+        <span class="queue-url"></span>
+        <span class="queue-meta"></span>
       </div>
       <div class="queue-actions">
         <button class="queue-vote-btn" onclick="upvoteQueue(${entry.id})" aria-label="Upvote">
@@ -995,6 +973,14 @@ function renderQueue(queue) {
         ${removeBtn}
       </div>
     `;
+
+    // Text that came from users: set as plain text, never as HTML, or it could run as code
+    const urlEl = el.querySelector('.queue-url');
+    urlEl.textContent = displayUrl;
+    urlEl.title = entry.url;
+    el.querySelector('.queue-meta').textContent =
+      `Added by ${entry.added_by === userId ? 'you' : entry.added_by?.slice(0, 8) + '…'}`;
+
     queueList.appendChild(el);
   });
 }
@@ -1003,13 +989,13 @@ function renderQueue(queue) {
  * Extract a human-readable label from a video URL.
  */
 function extractVideoLabel(url) {
+  const source = VideoSources.findSource(url);
+  if (source) {
+    const video = source.parse(url);
+    return `${source.label}${video.kind === 'short' ? ' Short' : ''} · ${video.videoId}`;
+  }
   try {
     const u = new URL(url);
-    // YouTube
-    const v = u.searchParams.get('v');
-    if (v) return `youtube.com/watch?v=${v}`;
-    if (u.hostname === 'youtu.be') return `youtu.be/${u.pathname.slice(1)}`;
-    // Fallback
     return u.hostname + u.pathname;
   } catch {
     return url.length > 40 ? url.slice(0, 40) + '…' : url;
@@ -1021,7 +1007,7 @@ function extractVideoLabel(url) {
  */
 function addToQueue() {
   const url = queueUrlInput.value.trim();
-  if (!url) { toast('Enter a YouTube URL to nominate.', 'error'); return; }
+  if (!url) { toast('Enter a video URL to nominate.', 'error'); return; }
   sendWs({ type: 'QUEUE_ADD', url });
   queueUrlInput.value = '';
   toast('Video added to queue!', 'success');
@@ -1154,7 +1140,16 @@ function renderChatReaction(msg) {
 
 /**
  * Render chat history for late joiners (FR-10 + FR-03).
+ * Clears the chat first, or a reconnect would show every message twice.
  */
+function renderChatHistory(messages) {
+  chatMessages.innerHTML = '';
+  messages.forEach(msg => {
+    if (msg.type === 'CHAT_REACTION') renderChatReaction(msg);
+    else renderChatMessage(msg);
+  });
+}
+
 // ══════════════════════════════════════════════════════════════════════════
 // FR-08: Display Name Change (mid-session)
 // ══════════════════════════════════════════════════════════════════════════
@@ -1175,6 +1170,19 @@ function changeName() {
 // ══════════════════════════════════════════════════════════════════════════
 
 function togglePlay() {
+  // Guests play/pause only their own video. "Sync Now" brings them back to the room.
+  if (!isHostController()) {
+    if (!canApplyPlayerState()) return;
+    if (player.isPlaying()) {
+      player.pause();
+      btnPlayPause.textContent = '▶';
+    } else {
+      player.play();
+      btnPlayPause.textContent = '⏸';
+    }
+    return;
+  }
+
   const position = getCanonicalPosition();
   if (localStatus === 'playing') {
     logSync(`[PLAY-BTN] Pausing video at ${position.toFixed(1)}s`);
@@ -1290,7 +1298,7 @@ document.addEventListener('keydown', (event) => {
 // Load URL (host panel)
 function loadVideo() {
   const url = urlInput.value.trim();
-  if (!url) { toast('Enter a YouTube URL first.', 'error'); return; }
+  if (!url) { toast('Enter a video URL first.', 'error'); return; }
   sendWs({ type: 'LOAD', url });
   urlInput.value = '';
 }
@@ -1309,7 +1317,7 @@ function leaveRoom() {
   if (poller) clearInterval(poller);
   if (pendingRetryTimer) clearTimeout(pendingRetryTimer);
   if (syncVerificationTimer) clearInterval(syncVerificationTimer);
-  if (ytPlayer?.destroy) ytPlayer.destroy();
+  destroyPlayer();
   sessionStorage.clear();
   location.replace('/');
 }
@@ -1391,6 +1399,16 @@ function handleSyncRequest(msg) {
 
 // Apply canonical sync response from the server.
 function handleSyncResponse(msg) {
+  if (playerBroken) rebuildPlayer();
+
+  // The host loaded another video and we missed it: switch to it like a late joiner.
+  const video = VideoSources.parse(msg.url);
+  if (video && !isSameVideo(video, activeVideo)) {
+    handleMessage({ ...msg, type: 'CATCHUP' });
+    isManualSyncRequest = false;
+    return;
+  }
+
   const { position, status } = applyPlaybackClock(msg, msg.status ?? localStatus);
   logSync(`[SYNC-RESPONSE-RCV] source=${msg.source ?? 'legacy'} position=${position.toFixed(1)}s status=${status}`);
 

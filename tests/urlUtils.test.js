@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const { normaliseUrl } = require('../server/urlUtils');
+const { normaliseUrl, isYouTubeVideoUrl } = require('../server/urlUtils');
 
 describe('urlUtils — normaliseUrl()', () => {
   test('converts YouTube watch URL to nocookie embed', () => {
@@ -56,5 +56,31 @@ describe('urlUtils — normaliseUrl()', () => {
   test('handles YouTube URL with no video ID param', () => {
     const result = normaliseUrl('https://www.youtube.com/channel/UCxyz');
     expect(result).toBe('https://www.youtube.com/channel/UCxyz');
+  });
+});
+
+describe('urlUtils — isYouTubeVideoUrl()', () => {
+  test.each([
+    'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    'https://youtube.com/watch?v=dQw4w9WgXcQ&t=120',
+    'https://m.youtube.com/watch?v=dQw4w9WgXcQ',
+    'https://youtu.be/dQw4w9WgXcQ?si=share',
+    'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0',
+    'https://www.youtube.com/shorts/dQw4w9WgXcQ',
+    'https://youtube.com/shorts/dQw4w9WgXcQ?feature=share',
+  ])('accepts %s', (url) => {
+    expect(isYouTubeVideoUrl(url)).toBe(true);
+  });
+
+  test.each([
+    'https://www.youtube.com/watch?v=%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E', // HTML in the id
+    'https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ',
+    'javascript:alert(1)//youtube.com/watch?v=dQw4w9WgXcQ',
+    'https://vimeo.com/12345',
+    'https://www.youtube.com/channel/UCxyz',
+    'not-a-url',
+    '',
+  ])('rejects %s', (url) => {
+    expect(isYouTubeVideoUrl(url)).toBe(false);
   });
 });

@@ -68,6 +68,12 @@
       height: 100%;
       border: none;
     }
+    /* Shorts are upright (9:16): full height, width follows. */
+    #video-shell[data-kind="short"] {
+      width: auto;
+      max-width: 100%;
+      aspect-ratio: 9 / 16;
+    }
     /* Empty state */
     .empty-state {
       position: absolute;
@@ -664,7 +670,7 @@
       <div class="empty-state" id="empty-state">
         <div class="empty-state-icon">🎬</div>
         <h2>No Video Loaded</h2>
-        <p id="empty-state-hint">Paste a YouTube URL in the panel on the right to get started.</p>
+        <p id="empty-state-hint">Paste a YouTube video or Shorts URL in the panel on the right to get started.</p>
       </div>
 
       <!-- YouTube iframe (hidden until URL loaded) -->
@@ -691,7 +697,7 @@
         <div class="sidebar-section" id="url-section">
           <div class="sidebar-title">Load Video</div>
           <div class="url-loader">
-            <input class="input" id="url-input" type="url" placeholder="YouTube URL…" aria-label="YouTube video URL" />
+            <input class="input" id="url-input" type="url" placeholder="YouTube or Shorts URL…" aria-label="Video URL" />
             <button class="btn btn-primary" id="btn-load" style="padding:9px 14px;" onclick="loadVideo()">▶</button>
           </div>
         </div>
@@ -750,7 +756,7 @@
         <div class="sidebar-section">
           <div class="sidebar-title">Nominate a Video</div>
           <div class="queue-add-row">
-            <input class="input" id="queue-url-input" type="url" placeholder="YouTube URL…" aria-label="Queue video URL" />
+            <input class="input" id="queue-url-input" type="url" placeholder="YouTube or Shorts URL…" aria-label="Queue video URL" />
             <button class="btn btn-primary" id="btn-queue-add" style="padding:9px 14px;" onclick="addToQueue()">+</button>
           </div>
         </div>
@@ -800,7 +806,7 @@
 
       <!-- Guest message (shown instead when not host) -->
       <div class="guest-controls-msg hidden" id="guest-msg">
-        ⏸ Playback controlled by the host
+        ⏯ Play/Pause is just for you. Press Sync Now to catch up with the room.
       </div>
     </footer>
   </div>
@@ -810,6 +816,10 @@
 
   <!-- YouTube IFrame API -->
   <script src="https://www.youtube.com/iframe_api"></script>
+  <!-- Video adapters: URL adapters (shared with the server), then player adapters -->
+  <script src="/js/sources/youtubeSource.js"></script>
+  <script src="/js/sources/videoSources.js"></script>
+  <script src="/js/players/youtubePlayer.js"></script>
   <script src="/js/room.js"></script>
 </body>
 </html>

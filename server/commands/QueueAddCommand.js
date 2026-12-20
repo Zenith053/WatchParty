@@ -6,12 +6,16 @@
 
 const BaseCommand = require('./BaseCommand');
 const { addToQueue } = require('../queueService');
+const { isSupportedVideoUrl } = require('../urlUtils');
 
 class QueueAddCommand extends BaseCommand {
   validate(msg) {
     const rawUrl = (msg.url ?? '').trim();
     if (!rawUrl) {
       return { valid: false, error: 'URL is required' };
+    }
+    if (!isSupportedVideoUrl(rawUrl)) {
+      return { valid: false, error: 'This video link is not supported' };
     }
     return { valid: true };
   }

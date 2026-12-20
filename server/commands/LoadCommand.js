@@ -1,13 +1,14 @@
 /**
  * LoadCommand.js — Host loads a new video URL
- * Validates URL, normalises YouTube links, updates state, broadcasts LOAD.
+ * Validates URL (it must match one of our video adapters), normalises it,
+ * updates state, broadcasts LOAD.
  */
 'use strict';
 
 const BaseCommand = require('./BaseCommand');
 const { setState, buildPlaybackClock } = require('../stateStore');
 const { clearSkipVotes } = require('../queueService');
-const { normaliseUrl } = require('../urlUtils');
+const { normaliseUrl, isSupportedVideoUrl } = require('../urlUtils');
 
 class LoadCommand extends BaseCommand {
   validate(msg) {
@@ -17,6 +18,9 @@ class LoadCommand extends BaseCommand {
     const url = normaliseUrl(msg.url ?? '');
     if (!url) {
       return { valid: false, error: 'Invalid video URL' };
+    }
+    if (!isSupportedVideoUrl(msg.url)) {
+      return { valid: false, error: 'This video link is not supported' };
     }
     return { valid: true };
   }
